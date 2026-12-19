@@ -1,0 +1,157 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Montar o jogo (junta as partes e baixa as bibliotecas para funcionar offline)
+        run: |
+          unzip -o game.zip
+          ls -la game.html
+          pip install pillow
+          python3 - <<'PY'
+          import re, os, urllib.request
+          s = open('game.html', encoding='utf8').read()
+          os.makedirs('www/lib', exist_ok=True)
+          urls = sorted(set(re.findall(r'<script src="(https://[^"]+)"', s)))
+          print('bibliotecas:', urls)
+          for u in urls:
+              name = u.split('/')[-1]
+              data = urllib.request.urlopen(u, timeout=90).read()
+              open('www/lib/' + name, 'wb').write(data)
+              s = s.replace('src="' + u + '"', 'src="lib/' + name + '"')
+          open('www/index.html', 'w', encoding='utf8').write(s)
+          print('index.html pronto:', len(s))
+          PY
+
+      - name: Instalar Capacitor
+        run: |
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.ironforce.game",
+            "appName": "Iron Force",
+            "webDir": "www",
+            "backgroundColor": "#0b1022",
+            "android": { "allowMixedContent": true }
+          }
+          EOF
+          npx cap add android
+
+      - name: Ajustar app Android (tela cheia, paisagem, icone)
+        run: |
+          mkdir -p android/app/src/main/java/com/ironforce/game
+          cat > android/app/src/main/java/com/ironforce/game/MainActivity.java <<'EOF'
+          package com.ironforce.game;
+
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            protected void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              if (Build.VERSION.SDK_INT >= 28) {
+                getWindow().getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+              }
+              hideBars();
+            }
+
+            @Override
+            public void onWindowFocusChanged(boolean hasFocus) {
+              super.onWindowFocusChanged(hasFocus);
+              if (hasFocus) hideBars();
+            }
+
+            private void hideBars() {
+              WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+              WindowInsetsControllerCompat c =
+                  new WindowInsetsControllerCompat(getWindow(), getWindow().getDecorView());
+              c.hide(WindowInsetsCompat.Type.systemBars());
+              c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+          }
+          EOF
+          python3 - <<'PY'
+          import os
+          from PIL import Image, ImageDraw, ImageFont
+          p = 'android/app/src/main/AndroidManifest.xml'
+          m = open(p, encoding='utf8').read()
+          m = m.replace('<application', '<application android:largeHeap="true" android:hardwareAccelerated="true"', 1)
+          m = m.replace('<activity', '<activity android:screenOrientation="sensorLandscape"', 1)
+          open(p, 'w', encoding='utf8').write(m)
+          res = 'android/app/src/main/res'
+          open(res + '/values/ic_launcher_background.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0B1022</color>\n</resources>\n')
+          def shield(d, cx, cy, w, h):
+              pts = [(cx, cy - h/2), (cx + w/2, cy - h*.38), (cx + w/2, cy + h*.05), (cx + w*.32, cy + h*.34), (cx, cy + h/2), (cx - w*.32, cy + h*.34), (cx - w/2, cy + h*.05), (cx - w/2, cy - h*.38)]
+              d.polygon(pts, fill=(255, 122, 26, 255), outline=(255, 214, 140, 255))
+              d.line(pts + [pts[0]], fill=(255, 226, 170, 255), width=max(2, int(w/28)))
+          def draw(size, legacy):
+              im = Image.new('RGBA', (size, size), (11, 16, 34, 255) if legacy else (0, 0, 0, 0))
+              d = ImageDraw.Draw(im)
+              if legacy:
+                  d.rounded_rectangle([0, 0, size - 1, size - 1], radius=int(size * .22), fill=(11, 16, 34, 255))
+              k = .62 if legacy else .44
+              shield(d, size/2, size/2, size * k, size * k * 1.15)
+              try:
+                  f = ImageFont.load_default(size=int(size * k * .5))
+              except TypeError:
+                  f = ImageFont.load_default()
+              d.text((size/2, size/2 + size*.02), 'IF', font=f, fill=(255, 255, 255, 255), anchor='mm')
+              return im
+          for dn, leg, fg in [('mdpi', 48, 108), ('hdpi', 72, 162), ('xhdpi', 96, 216), ('xxhdpi', 144, 324), ('xxxhdpi', 192, 432)]:
+              d = res + '/mipmap-' + dn
+              os.makedirs(d, exist_ok=True)
+              draw(leg, True).save(d + '/ic_launcher.png')
+              draw(leg, True).save(d + '/ic_launcher_round.png')
+              draw(fg, False).save(d + '/ic_launcher_foreground.png')
+          print('icones ok')
+          PY
+
+      - name: Sincronizar e compilar o APK
+        run: |
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../IronForce.apk
+
+      - name: Guardar o APK (aba Actions > Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: IronForce-APK
+          path: IronForce.apk
+
+      - name: Publicar o APK em Releases (link direto para baixar no celular)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: IRON FORCE APK ${{ github.run_number }}
+          files: IronForce.apk
